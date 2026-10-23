@@ -962,6 +962,25 @@ els.saveTxt.onclick = () => {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 };
 
+// 본문을 드래그해 복사하면 (회의록 양식일 때) 줄바꿈 없이 화자별 한 문단으로 붙인다.
+document.addEventListener('copy', (e) => {
+  const sel = window.getSelection();
+  const text = String(sel);
+  if (!text || isTyping(e.target) || !sel.rangeCount) return;
+  if (!els.transcript.contains(sel.getRangeAt(0).commonAncestorContainer)) return;
+  if (document.querySelector('input[name="fmt"]:checked').value !== 'minutes') return;
+  const paras = [];
+  for (const raw of text.split(/\n+/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (line.startsWith('◯')) paras.push(`◯${line.slice(1).trim()}  `);
+    else if (paras.length) paras[paras.length - 1] += (paras[paras.length - 1].endsWith('  ') ? '' : ' ') + line;
+    else paras.push(line);
+  }
+  e.preventDefault();
+  e.clipboardData.setData('text/plain', paras.map((p) => p.trimEnd()).join('\n\n'));
+});
+
 // Ctrl+C with lines selected (and no text highlighted) copies them in the chosen format.
 document.addEventListener('copy', (e) => {
   if (String(window.getSelection()) || !state.selected.size || isTyping(e.target)) return;
