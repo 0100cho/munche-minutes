@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>문체위 실시간 속기 - 한국관광공사 상황반</title>
   <meta name="description" content="국회 문화체육관광위원회 실시간 AI 속기 뷰어 — 키워드 검색, 화자 지정, 회의록 양식 복사" />
-  <link rel="stylesheet" href="./style.css?v=10" />
+  <link rel="stylesheet" href="./style.css?v=11" />
 </head>
 <body>
   <header class="topbar">
@@ -68,6 +68,7 @@
         <ol id="roster" class="roster"></ol>
         <div id="detected" class="detected"></div>
         <button id="applyAllSuggest" class="btn small" hidden></button>
+        <label class="toggle guess-toggle" title="위원 질의 중 '…습니까' 다음 '예, 저희가…'로 시작하는 줄을 답변자로, 다시 질문으로 돌아오는 줄을 위원으로 추정합니다"><input id="guessQA" type="checkbox" checked /> 질의응답 추정 (적극 모드)</label>
         <p class="hint">줄을 클릭한 뒤 숫자키 <kbd>1</kbd>~<kbd>9</kbd>로 그 줄부터 화자 지정 · <kbd>0</kbd> 지정 해제</p>
         <details id="baseRoster" class="base-roster">
           <summary>문체위 기본 명부 (위원·피감기관장)</summary>
@@ -120,7 +121,7 @@
     화자 지정은 이 브라우저에만 저장됩니다.
   </footer>
 
-  <script src="./data.js?v=10"></script>
-  <script src="./app.js?v=10"></script>
+  <script src="./data.js?v=11"></script>
+  <script src="./app.js?v=11"></script>
 </body>
 </html>

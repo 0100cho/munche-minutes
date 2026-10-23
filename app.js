@@ -15,7 +15,7 @@ const els = {
   copySel: $('copySel'), copyMatches: $('copyMatches'), copyAll: $('copyAll'), saveTxt: $('saveTxt'),
   withTime: $('withTime'),
   rosterForm: $('rosterForm'), rosterInput: $('rosterInput'), roster: $('roster'), detected: $('detected'),
-  applyAll: $('applyAllSuggest'), baseRoster: $('baseRoster'),
+  applyAll: $('applyAllSuggest'), baseRoster: $('baseRoster'), guessQA: $('guessQA'),
   fixInput: $('fixInput'), fixSave: $('fixSave'), autoName: $('autoName'), fixCount: $('fixCount'),
   results: $('results'), resultCount: $('resultCount'),
   pop: $('popover'), popInput: $('popInput'), popList: $('popList'), popClear: $('popClear'),
@@ -32,6 +32,7 @@ const state = {
   roster: [],
   orgNames: {},       // 기관장 직함 -> 본문 인사말에서 알게 된 이름
   fixRules: [], autoName: true,
+  guessQA: true, guesses: new Set(), // 질의응답 추정으로 나온 제안 (n)
   suggestions: new Map(), // n -> label
   terms: [], regex: null,
   matches: [],        // ns
@@ -268,6 +269,9 @@ const RE_ANSWER = /(장관|차관|청장|이사장|위원장|사장|원장|관�
 const MEMBERS = MUNCHE.members;
 const MEMBER_NAMES = MEMBERS.map((m) => m.name);
 const CHAIR = MEMBERS.find((m) => m.role === '위원장');
+// Lawmakers only: "○○○ 위원", "위원장 ○○○", "간사 ○○○". Agency heads such as
+// "게임물관리위원장" or "영화진흥위원회 위원장" count as answerers.
+const isQuestioner = (label) => /^(위원장|간사)(\s|$)|\s(위원|간사)$/.test(label || '');
 const memberLabel = (name) => (CHAIR && name === CHAIR.name ? `위원장 ${name}` : `${name} 위원`);
 
 // 회의록식 직함: 국립국어원+원장 → 국립국어원장, 국립중앙극장+극장장 → 국립중앙극장장, 한국관광공사+사장 → 한국관광공사사장.
@@ -466,7 +470,85 @@ function computeSuggestions() {
       if (label) put(i + 1, label);
     }
   }
+  state.guesses = state.guessQA ? guessQA(sug) : new Set();
   state.suggestions = sug;
+}
+
+/* ---------- 질의응답 추정 (적극 모드) ---------- */
+// 위원 질의 시간 안에서 "…하셨습니까" 다음 줄이 "예, 저희가…"로 시작하면 답변자,
+// 답변 중에 "그러면…", "○○ 사장님" 같은 말이 나오면 다시 질의 위원으로 추정한다.
+const RE_Q_END = /(?:니까|까요|세요|시죠|시지요|거예요|잖아요|십시오|하시고요|겁니까|건가요|나요|어요\?|\?)\s*$/;
+const RE_A_START = /^(?:예|네|그렇습니다|맞습니다|아닙니다|아니요|아니고요|저희가|저희는|저희도|제가\s*알기로|말씀하신|위원님\s*(?:말씀|께서|지적|질의)|지적하신|지적해\s*주신|검토하겠습니다|살펴보겠습니다|그\s*부분은|그\s*부분에\s*대해서는|현재\s*저희|일단\s*저희)/;
+const RE_Q_START = /^(?:그러면|그럼|그런데|아니\s|아니요\s*그게|그래서\s*제가|자\s|다음\s*(?:PPT|자료|화면)|PPT|화면|자료\s*(?:보|화면)|제가\s*(?:보기|질의|말씀|묻|여쭤))/;
+const VOC_HEADS = '장관|차관|청장|차장|이사장|위원장|사장|원장|관장|총장|회장|처장|실장|국장|본부장|단장|대표|소장';
+const RE_VOCATIVE = new RegExp(`(?:(${ORG_ALT})\\s*)?(?:([가-힣]{2,4})\\s+)?(${VOC_HEADS})님`, 'g');
+
+// 이름이 아니라 말끝·조사로 끝나는 말: "당시에 원장님", "이것은 장관님"
+const RE_NOT_NAME = /(?:다|요|에|은|는|이|가|을|를|의|고|서|게|까|죠|면|데|든|만|께|던|된|할|님)$/;
+// 질의 위원이 부른 답변자: "관광공사 사장님", "최병환 위원장님", "장관님".
+// 직함만 부른 경우("원장님")는 이 회의에서 그 직함으로 인사한 기관장이 하나일 때만 특정한다.
+function addressedOfficial(t, byHead) {
+  let found = null;
+  for (const m of t.matchAll(RE_VOCATIVE)) {
+    const [, org, name, head] = m;
+    if (org) { const o = findOrg(org, head) || findOrg(org); if (o) { found = officialLabel(o); continue; } }
+    if (name && okName(name) && !RE_NOT_NAME.test(name)) {
+      const o = ORGS.find((x) => {
+        const known = state.orgNames[x.title] || x.name;
+        return x.head === head && known && closestName(name, [known]);
+      });
+      if (o) { found = officialLabel(o); continue; }
+      if (head !== '위원장') { found = `${head} ${name}`; continue; } // 명부에 없는 간부: "총장 강동정"
+    }
+    if (head === '위원장') continue; // 맨 "위원장님"은 대개 사회자
+    if (head === '장관' || head === '청장') { found = officialLabel(ORGS.find((x) => x.head === head)); continue; }
+    const seen = byHead[head];
+    if (seen && seen.size === 1) found = [...seen][0];
+  }
+  return found;
+}
+const isIntro = (t) => RE_ORG_INTRO.test(t) || RE_ORG_INTRO2.test(t) || RE_ORG_INTRO0.test(t) || RE_STAFF_INTRO.test(t);
+
+function guessQA(sug) {
+  const guesses = new Set();
+  const segs = state.segs;
+  const byHead = {};      // 이 회의에서 인사·지정된 기관장 (직함별)
+  for (const l of [...Object.values(state.assign), ...sug.values()]) {
+    const o = ORGS.find((x) => l === x.title || l.startsWith(`${x.title} `));
+    if (o) (byHead[o.head] ||= new Set()).add(l);
+  }
+  let asker = null;       // 질의 중인 위원
+  let answerer = null;    // 그 위원이 부른 답변자
+  let mode = 'q';
+  for (let i = 0; i < segs.length; i++) {
+    const s = segs[i];
+    const t = s.t;
+    const explicit = state.assign[s.n] !== undefined ? state.assign[s.n] : sug.get(s.n);
+    if (explicit !== undefined) {
+      const cur = explicit || null;
+      if (!cur || cur === chairLabel()) asker = null;
+      else if (isQuestioner(cur)) { asker = cur; answerer = addressedOfficial(t, byHead); mode = 'q'; }
+      else if (isIntro(t)) asker = null; // 업무보고·인사말
+      else { mode = 'a'; answerer = cur; }
+      continue;
+    }
+    if (!asker) continue;
+    if (/^(?:예\s*)?수고(?:하셨|많으셨)습니다/.test(t)) { // 질의 시간 끝: 사회자
+      sug.set(s.n, chairLabel()); guesses.add(s.n); asker = null; continue;
+    }
+    const prev = segs[i - 1]?.t || '';
+    const voc = addressedOfficial(t, byHead);
+    if (mode === 'q') {
+      if (voc) answerer = voc;
+      if (answerer && RE_A_START.test(t) && (RE_Q_END.test(prev) || addressedOfficial(prev, byHead))) {
+        sug.set(s.n, answerer); guesses.add(s.n); mode = 'a';
+      }
+    } else if (RE_Q_START.test(t) || voc || (RE_Q_END.test(t) && !RE_A_START.test(t) && t.length > 15)) {
+      if (voc) answerer = voc;
+      sug.set(s.n, asker); guesses.add(s.n); mode = 'q';
+    }
+  }
+  return guesses;
 }
 
 // Speaker label effective at each index of state.segs.
@@ -572,7 +654,8 @@ function renderDetected() {
     els.detected.append(b);
   }
   els.applyAll.hidden = !state.suggestions.size;
-  els.applyAll.textContent = `화자 제안 ${state.suggestions.size}건 모두 적용`;
+  const g = [...state.suggestions.keys()].filter((n) => state.guesses.has(n)).length;
+  els.applyAll.textContent = `화자 제안 ${state.suggestions.size}건 모두 적용${g ? ` (추정 ${g}건 포함)` : ''}`;
 }
 
 /* ---------- rendering ---------- */
@@ -593,7 +676,7 @@ const isMatch = (seg) => !!state.regex && seg.t.search(state.regex) !== -1;
 function fillLine(el, seg) {
   const sug = state.suggestions.get(seg.n);
   el.querySelector('.x').innerHTML =
-    (sug ? `<span class="sug" data-sug="${esc(sug)}" title="클릭하면 이 줄부터 화자로 지정">제안 · ${esc(sug)} ✓</span>` : '') + highlight(seg.t) +
+    (sug ? `<span class="sug${state.guesses.has(seg.n) ? ' guess' : ''}" data-sug="${esc(sug)}" title="클릭하면 이 줄부터 화자로 지정">${state.guesses.has(seg.n) ? '추정' : '제안'} · ${esc(sug)} ✓</span>` : '') + highlight(seg.t) +
     (seg.t !== seg.raw ? `<span class="fx" title="AI 자막 원문: ${esc(seg.raw)}">교정</span>` : '');
 }
 
@@ -614,7 +697,7 @@ function makeSpeakerHeader(n, label) {
   const h = document.createElement('div');
   h.className = 'spk';
   h.dataset.n = n;
-  h.innerHTML = `<button class="spk-name" data-act="sum" title="클릭하면 질의·답변 요지 요약">◯ ${esc(label)}</button><button class="edit" data-act="block" title="이 화자의 발언을 한꺼번에 복사 (시각 없이)">발언 복사</button><button class="edit" data-act="edit" title="화자 바꾸기">변경</button><button class="del" data-act="del" title="여기서 화자 지정 해제">해제</button>`;
+  h.innerHTML = `<button class="spk-name" data-act="sum" title="클릭하면 질의·답변 요지 요약">◯ ${esc(label)}</button>${isQuestioner(label) && label !== chairLabel() ? '<button class="edit" data-act="ai" title="AI가 이 질의 구간의 질문·답변 화자를 나눠 지정합니다 (API 키 필요)">AI 화자</button>' : ''}<button class="edit" data-act="block" title="이 화자의 발언을 한꺼번에 복사 (시각 없이)">발언 복사</button><button class="edit" data-act="edit" title="화자 바꾸기">변경</button><button class="del" data-act="del" title="여기서 화자 지정 해제">해제</button>`;
   return h;
 }
 
@@ -821,6 +904,7 @@ els.transcript.addEventListener('click', (e) => {
     if (act === 'edit') openPopover(n, e.target);
     if (act === 'del') setSpeaker(n, null);
     if (act === 'sum') openSummary(n, e.target);
+    if (act === 'ai') runSpeakerAI(n, e.target);
     if (act === 'block') {
       const block = speakerBlock(n);
       copyText(formatSegs(block), `발언 ${block.length}줄 복사했습니다`);
@@ -1067,9 +1151,6 @@ function loadSdk() {
 }
 
 const getApiKey = () => load('munche.apiKey', '');
-// Lawmakers only: "○○○ 위원", "위원장 ○○○", "간사 ○○○". Agency heads such as
-// "게임물관리위원장" or "영화진흥위원회 위원장" count as answerers.
-const isQuestioner = (label) => /^(위원장|간사)(\s|$)|\s(위원|간사)$/.test(label || '');
 
 // The 질의 block a speaker header starts: runs until the next speaker change to a
 // different 위원/위원장, so answers from 장관·기관장 stay inside the block.
@@ -1179,20 +1260,124 @@ async function runSummary() {
       if (!ctx.open) store(summaryKey(), result); // an unfinished live block will change; don't cache it
       renderSummary(result);
     } catch (e) {
-      if (e instanceof Anthropic.AuthenticationError) throw new Error('API 키가 올바르지 않습니다. [API 키]에서 다시 입력해 주세요.');
-      if (e instanceof Anthropic.RateLimitError) throw new Error('요청이 많아 잠시 제한됐습니다. 잠시 후 다시 시도해 주세요.');
-      if (e instanceof Anthropic.APIConnectionError) throw new Error('AI 서버에 연결하지 못했습니다. 네트워크를 확인해 주세요.');
-      if (e instanceof Anthropic.APIError && /credit balance/i.test(e.message)) {
-        throw new Error('API 크레딧 잔액이 없습니다. console.anthropic.com → Plans & Billing에서 크레딧을 충전한 뒤 [다시 요약]을 눌러 주세요. (Claude Pro 구독과 API 요금은 별개입니다)');
-      }
-      if (e instanceof Anthropic.APIError) throw new Error(`AI 요청 오류 (${e.status ?? '?'}): ${e.message}`);
-      throw e;
+      throw apiError(e, Anthropic);
     }
   } catch (e) {
     if (req !== sumReq) return;
     els.sumBody.innerHTML = `<p class="sum-err">${esc(e.message || '요약에 실패했습니다.')}</p>`;
   } finally {
     if (req === sumReq) setSumBusy(false);
+  }
+}
+
+// SDK 오류를 한국어 안내로 바꾼다.
+function apiError(e, Anthropic) {
+  if (e instanceof Anthropic.AuthenticationError) return new Error('API 키가 올바르지 않습니다. 화자 이름 클릭 → 요약 창의 [API 키]에서 다시 입력해 주세요.');
+  if (e instanceof Anthropic.RateLimitError) return new Error('요청이 많아 잠시 제한됐습니다. 잠시 후 다시 시도해 주세요.');
+  if (e instanceof Anthropic.APIConnectionError) return new Error('AI 서버에 연결하지 못했습니다. 네트워크를 확인해 주세요.');
+  if (e instanceof Anthropic.APIError && /credit balance/i.test(e.message)) {
+    return new Error('API 크레딧 잔액이 없습니다. console.anthropic.com → Plans & Billing에서 크레딧을 충전한 뒤 다시 시도해 주세요. (Claude Pro 구독과 API 요금은 별개입니다)');
+  }
+  if (e instanceof Anthropic.APIError) return new Error(`AI 요청 오류 (${e.status ?? '?'}): ${e.message}`);
+  return e;
+}
+
+/* ---------- AI 화자 나누기 ---------- */
+const SPK_MAX_LINES = 500;
+const SPK_SCHEMA = {
+  type: 'object',
+  properties: {
+    changes: {
+      type: 'array',
+      description: '화자가 바뀌는 줄. 줄 번호 순서대로.',
+      items: {
+        type: 'object',
+        properties: {
+          n: { type: 'integer', description: '화자가 바뀌는 줄의 번호' },
+          speaker: { type: 'string', description: '그 줄부터 말하는 사람. 후보 명단의 표기를 그대로 쓴다.' },
+        },
+        required: ['n', 'speaker'],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ['changes'],
+  additionalProperties: false,
+};
+const SPK_SYSTEM = [
+  '국회 상임위원회(국정감사 등) 실시간 AI 자막에서 한 위원의 질의 시간을 받아, 줄마다 누가 말하는지 판단한다.',
+  '- 질의 위원의 질문과 답변자(장관·기관장·간부·증인·참고인)의 답변이 번갈아 나온다. 사회자(위원장)가 끼어들 수 있다.',
+  '- 화자가 바뀌는 줄만 changes에 넣는다. 첫 줄은 질의 위원이다.',
+  '- 한 줄에 두 사람 말이 섞여 있으면 그 줄을 시작하는 사람으로 정한다.',
+  '- 화자는 후보 명단의 표기를 그대로 쓴다. 명단에 없는 사람이 분명하면 회의록식으로 "기관직위 이름"(모르면 직위만)으로 쓴다.',
+  '- 답변자는 질의 위원이 부른 호칭("○○ 사장님", "장관님")과 답변 내용으로 판단한다. 확신이 없으면 바꾸지 않는다.',
+  '- 자막은 음성 인식 결과라 문장부호가 없고 오탈자가 있다.',
+].join('\n');
+
+let spkBusy = false;
+async function runSpeakerAI(n, btn) {
+  if (spkBusy) return toast('AI 화자 분석이 이미 진행 중입니다.');
+  const apiKey = getApiKey();
+  if (!apiKey) return toast('Anthropic API 키가 필요합니다. 화자 이름을 눌러 요약 창의 [API 키]에서 입력해 주세요.');
+  const r = summaryRange(n);
+  if (!r) return;
+  const lines = state.segs.slice(r.start, r.end + 1);
+  if (lines.length > SPK_MAX_LINES) return toast(`구간이 너무 깁니다(${lines.length}줄). 다음 위원의 화자 지정이 빠져 있는지 확인해 주세요.`);
+
+  // 후보: 질의 위원, 사회자, 이 회의에서 지정·제안된 기관장, 이 구간에 언급된 기관의 기관장
+  const cand = new Set([r.label, chairLabel()]);
+  for (const l of [...Object.values(state.assign), ...state.suggestions.values()]) if (l && !isQuestioner(l)) cand.add(l);
+  const text = lines.map((s) => s.t).join(' ');
+  for (const m of text.matchAll(RE_ORG_ANY)) for (const o of ORG_BY_KEY.get(squash(m[1])) || []) cand.add(officialLabel(o));
+
+  spkBusy = true;
+  const oldText = btn.textContent;
+  btn.textContent = '분석 중…'; btn.disabled = true;
+  try {
+    const { default: Anthropic } = await loadSdk();
+    const client = new Anthropic({ apiKey, dangerouslyAllowBrowser: true });
+    let res;
+    try {
+      res = await client.beta.messages.create({
+        model: SUM_MODEL,
+        max_tokens: 8000,
+        betas: ['server-side-fallback-2026-07-01'],
+        fallbacks: 'default',
+        output_config: { effort: 'medium', format: { type: 'json_schema', schema: SPK_SCHEMA } },
+        system: SPK_SYSTEM,
+        messages: [{
+          role: 'user',
+          content: `회의: ${state.current.subject} (${state.current.conf_date})\n질의 위원: ${r.label}\n` +
+            `후보 명단:\n${[...cand].map((c) => `- ${c}`).join('\n')}\n\n` +
+            `<속기>\n${lines.map((s) => `${s.n}\t${s.t}`).join('\n')}\n</속기>`,
+        }],
+      });
+    } catch (e) { throw apiError(e, Anthropic); }
+    if (res.stop_reason === 'refusal') throw new Error('AI가 이 구간의 분석을 거절했습니다.');
+    if (res.stop_reason === 'max_tokens') throw new Error('분석이 중간에 끊겼습니다. 다시 시도해 주세요.');
+    const { changes } = JSON.parse(res.content.find((b) => b.type === 'text').text);
+
+    const inBlock = new Set(lines.map((s) => s.n));
+    const norm = new Map([...cand].map((c) => [squash(c), c]));
+    const before = { ...state.assign };
+    let count = 0;
+    let cur = r.label;
+    for (const { n: cn, speaker } of changes.sort((a, b) => a.n - b.n)) {
+      const label = norm.get(squash(speaker || '')) || (speaker || '').trim();
+      if (!inBlock.has(cn) || !label || label === cur) continue;
+      state.assign[cn] = label; cur = label; count++;
+    }
+    if (!count) return toast('AI가 바꿀 화자를 찾지 못했습니다.');
+    saveAssign(); computeSuggestions(); renderAll(true); renderDetected();
+    toast(`AI 화자 지정 ${count}곳`, {
+      label: '되돌리기',
+      run: () => { state.assign = before; saveAssign(); computeSuggestions(); renderAll(true); renderDetected(); },
+    });
+  } catch (e) {
+    toast(e.message || 'AI 화자 분석에 실패했습니다.');
+  } finally {
+    spkBusy = false;
+    if (btn.isConnected) { btn.textContent = oldText; btn.disabled = false; }
   }
 }
 
@@ -1268,6 +1453,11 @@ els.fixSave.onclick = () => {
   recorrectAll();
   toast(`교정 사전 적용 (${state.fixRules.length - MUNCHE.fixes.length}개 항목)`);
 };
+els.guessQA.onchange = () => {
+  state.guessQA = els.guessQA.checked;
+  store('munche.guessQA', state.guessQA);
+  renderAll(true);
+};
 els.autoName.onchange = () => {
   state.autoName = els.autoName.checked;
   store('munche.autoName', state.autoName);
@@ -1281,6 +1471,8 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden && st
 state.roster = load('munche.roster', []);
 state.orgNames = load('munche.orgNames', {});
 state.autoName = load('munche.autoName', true);
+state.guessQA = load('munche.guessQA', true);
+els.guessQA.checked = state.guessQA;
 els.autoName.checked = state.autoName;
 els.fixInput.value = load('munche.fix', '');
 state.fixRules = buildFixRules(els.fixInput.value);

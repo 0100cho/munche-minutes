@@ -141,6 +141,8 @@ body {
   font-size: 12px; padding: 0 6px; border-radius: 4px;
   background: var(--suggest-bg); color: var(--suggest); border: 1px dashed currentColor; cursor: pointer;
 }
+.sug.guess { background: transparent; color: var(--muted); border-style: dotted; }
+.guess-toggle { display: block; margin-top: 8px; font-size: 13px; }
 mark { background: var(--mark); color: inherit; border-radius: 2px; padding: 0 1px; }
 .ln.cur mark { background: var(--mark-current); }
 .gap { margin: 6px 20px 6px 76px; color: var(--muted); font-size: 12px; }
