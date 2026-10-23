@@ -126,6 +126,8 @@ body {
 .ln.new { animation: fresh 2.5s ease-out; }
 @keyframes fresh { from { background: var(--accent-soft); } }
 .ln .t { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; padding-top: 3px; text-align: right; }
+/* 마우스로 긁어 복사할 때 시각·버튼·제안 표시는 빼고 본문만 */
+.ln .t, .ln .tools, .ln .sug, .spk .edit, .spk .del, .gap { user-select: none; -webkit-user-select: none; }
 .ln .x { word-break: keep-all; overflow-wrap: anywhere; }
 .ln .tools { display: flex; gap: 4px; align-items: flex-start; visibility: hidden; }
 .ln:hover .tools, .ln.active .tools { visibility: visible; }

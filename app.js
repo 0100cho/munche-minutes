@@ -614,7 +614,7 @@ function makeSpeakerHeader(n, label) {
   const h = document.createElement('div');
   h.className = 'spk';
   h.dataset.n = n;
-  h.innerHTML = `<button class="spk-name" data-act="sum" title="클릭하면 질의·답변 요지 요약">◯ ${esc(label)}</button><button class="edit" data-act="edit" title="화자 바꾸기">변경</button><button class="del" data-act="del" title="여기서 화자 지정 해제">해제</button>`;
+  h.innerHTML = `<button class="spk-name" data-act="sum" title="클릭하면 질의·답변 요지 요약">◯ ${esc(label)}</button><button class="edit" data-act="block" title="이 화자의 발언을 한꺼번에 복사 (시각 없이)">발언 복사</button><button class="edit" data-act="edit" title="화자 바꾸기">변경</button><button class="del" data-act="del" title="여기서 화자 지정 해제">해제</button>`;
   return h;
 }
 
@@ -801,6 +801,16 @@ function clickLine(n, e) {
   paintSelection();
 }
 
+// 화자 지정 줄부터 다음 화자 지정 직전까지.
+function speakerBlock(n) {
+  const segs = state.segs;
+  const i0 = segs.findIndex((s) => s.n === n);
+  if (i0 < 0) return [];
+  let j = i0 + 1;
+  while (j < segs.length && state.assign[segs[j].n] === undefined) j++;
+  return segs.slice(i0, j);
+}
+
 els.transcript.addEventListener('click', (e) => {
   const sugEl = e.target.closest('.sug');
   const lineEl = e.target.closest('.ln');
@@ -811,6 +821,10 @@ els.transcript.addEventListener('click', (e) => {
     if (act === 'edit') openPopover(n, e.target);
     if (act === 'del') setSpeaker(n, null);
     if (act === 'sum') openSummary(n, e.target);
+    if (act === 'block') {
+      const block = speakerBlock(n);
+      copyText(formatSegs(block), `발언 ${block.length}줄 복사했습니다`);
+    }
     return;
   }
   if (!lineEl) return;
