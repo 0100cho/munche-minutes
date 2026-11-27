@@ -1,8 +1,5 @@
 'use strict';
 
-const API = 'https://assembly-minutes-api.neoulneoul.workers.dev';
-const POLL_MS = 4000;
-const LIST_POLL_MS = 30000;
 const GAP_MINUTES = 10;
 const MAX_RESULTS = 500;
 
@@ -19,7 +16,9 @@ const els = {
   fixInput: $('fixInput'), fixSave: $('fixSave'), autoName: $('autoName'), fixCount: $('fixCount'),
   results: $('results'), resultCount: $('resultCount'),
   pop: $('popover'), popInput: $('popInput'), popList: $('popList'), popClear: $('popClear'),
-  toast: $('toast'),
+  toast: $('toast'), rename: $('renameMeeting'), saveHwpx: $('saveHwpx'), hwpxDept: $('hwpxDept'),
+  capOn: $('capOn'), capStatus: $('capStatus'), capUrl: $('capUrl'), capUrlSave: $('capUrlSave'),
+  exportBtn: $('exportArchive'), importBtn: $('importArchive'), importFile: $('importFile'),
 };
 
 const state = {
@@ -39,7 +38,6 @@ const state = {
   cur: -1,
   selected: new Set(),
   anchor: null, active: null,
-  pollTimer: null, listTimer: null,
   unseen: 0,
   loadToken: 0,
 };
@@ -59,12 +57,6 @@ function load(key, fallback) {
   try { const v = localStorage.getItem(key); return v ? JSON.parse(v) : fallback; } catch { return fallback; }
 }
 
-async function getJSON(path) {
-  const res = await fetch(API + path, { cache: 'no-store' });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.json();
-}
-
 let toastTimer;
 function toast(msg, action) {
   els.toast.innerHTML = esc(msg);
@@ -79,55 +71,68 @@ function toast(msg, action) {
   toastTimer = setTimeout(() => { els.toast.hidden = true; }, action ? 6000 : 2200);
 }
 
-const isMunche = (m) => m.channel === '문체위' || m.slug === 'munche' || /문화체육관광위원회/.test(m.subject || '');
+/* ---------- local archive (IndexedDB) ---------- */
+// Captions are kept only in this browser: meetings {id, subject, conf_date, segment_count, nextN, updated}
+// and segments {mid, n, t, at}.
+const DB = (() => {
+  let opening;
+  const open = () => opening || (opening = new Promise((resolve, reject) => {
+    const req = indexedDB.open('munche-minutes', 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      db.createObjectStore('meetings', { keyPath: 'id' });
+      db.createObjectStore('segs', { keyPath: ['mid', 'n'] }).createIndex('mid', 'mid');
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  }));
+  async function run(stores, mode, fn) {
+    const db = await open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(stores, mode);
+      const req = fn(tx);
+      tx.oncomplete = () => resolve(req ? req.result : undefined);
+      tx.onerror = tx.onabort = () => reject(tx.error);
+    });
+  }
+  return {
+    meetings: () => run('meetings', 'readonly', (tx) => tx.objectStore('meetings').getAll()),
+    segs: (mid) => run('segs', 'readonly', (tx) => tx.objectStore('segs').index('mid').getAll(mid)),
+    save: (meeting, rows) => run(['meetings', 'segs'], 'readwrite', (tx) => {
+      if (meeting) tx.objectStore('meetings').put(meeting);
+      const s = tx.objectStore('segs');
+      for (const r of rows) s.put(r);
+    }),
+  };
+})();
+
+// Strip runtime-only fields before writing a meeting record.
+const meetingRecord = (m) => ({
+  id: m.id, subject: m.subject, conf_date: m.conf_date, segment_count: m.segment_count, nextN: m.nextN, updated: m.updated,
+});
+function asMeeting(rec) { return { ...rec, xcgcd: rec.id, collecting: false }; }
+const kstDate = (d = new Date()) => new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Seoul' }).format(d);
 
 /* ---------- meetings ---------- */
 async function loadMeetings(initial) {
-  const [md, live] = await Promise.allSettled([getJSON('/api/md/live'), getJSON('/api/live/list')]);
-  if (md.status === 'fulfilled') {
-    state.meetings = (md.value.meetings || [])
-      .filter((m) => m.xcgcd && m.segment_count > 0 && isMunche(m))
-      .sort((a, b) => (b.collecting - a.collecting)
-        || String(b.conf_date).localeCompare(String(a.conf_date))
-        || String(b.started_at).localeCompare(String(a.started_at)));
-  } else if (initial) {
-    setStatus('회의 목록을 받지 못했습니다. 잠시 후 새로고침해 주세요.');
-    return;
+  let recs = [];
+  try { recs = await DB.meetings(); } catch (e) {
+    if (initial) toast('이 브라우저에서 저장소(IndexedDB)를 쓸 수 없어, 새로고침하면 받은 자막이 사라집니다.');
   }
-
-  const channel = live.status === 'fulfilled'
-    ? (live.value.xlist || []).find((x) => x.xcgcd && isMunche({ channel: x.xname, subject: x.xsubj }))
-    : null;
-  state.channel = channel || null;
-  const onAir = channel?.xstat === '1' ? channel : null;
-
+  const known = new Map(state.meetings.map((m) => [m.id, m]));
+  for (const r of recs) {
+    const m = known.get(r.id);
+    if (m) { if (m !== cap.meeting) Object.assign(m, r); } else known.set(r.id, asMeeting(r));
+  }
+  state.meetings = [...known.values()].sort((a, b) => String(b.id).localeCompare(String(a.id)));
+  markLive();
   renderMeetingSelect();
-  if (state.current) updateMeetingChrome();
 
   if (initial) {
     const fromHash = decodeURIComponent(location.hash.slice(1));
-    const pick = state.meetings.find((m) => m.xcgcd === fromHash) || state.meetings[0];
-    if (pick) selectMeeting(pick.xcgcd);
-    else setStatus('수집된 문체위 회의가 없습니다.');
-  } else if (state.current) {
-    const fresh = state.meetings.find((m) => m.xcgcd === state.current.xcgcd);
-    if (fresh) {
-      const wasLive = state.current.collecting;
-      state.current = fresh;
-      updateMeetingChrome();
-      if (wasLive && !fresh.collecting) stopPolling();
-      if (!wasLive && fresh.collecting) startPolling();
-    }
-  }
-
-  // Banner: a 문체위 broadcast that is not the one being viewed.
-  const otherLive = state.meetings.find((m) => m.collecting && m.xcgcd !== state.current?.xcgcd);
-  if (otherLive) {
-    showBanner(`문체위 생중계 진행 중: ${otherLive.subject}`, '이동', () => selectMeeting(otherLive.xcgcd));
-  } else if (onAir && !state.meetings.some((m) => m.xcgcd === onAir.xcgcd)) {
-    showBanner(`문체위 중계가 시작됐습니다 (${onAir.xsubj || '회의'}). 속기 수집이 시작되면 목록에 나타납니다.`);
-  } else {
-    els.banner.hidden = true;
+    const pick = state.meetings.find((m) => m.id === fromHash) || state.meetings[0];
+    if (pick) selectMeeting(pick.id);
+    else setStatus('아직 받은 자막이 없습니다. 문체위 생중계가 시작되면 자동으로 받아 이 브라우저에 저장합니다.');
   }
 }
 
@@ -142,61 +147,62 @@ function showBanner(text, actionLabel, action) {
 }
 
 function renderMeetingSelect() {
-  const cur = state.current?.xcgcd;
+  const cur = state.current?.id;
   els.select.innerHTML = state.meetings.map((m) => {
     const label = `${m.collecting ? '● 생중계 · ' : ''}${m.conf_date || '날짜미상'} ${m.subject} (${m.segment_count.toLocaleString()}줄)`;
-    return `<option value="${esc(m.xcgcd)}"${m.xcgcd === cur ? ' selected' : ''}>${esc(label)}</option>`;
+    return `<option value="${esc(m.id)}"${m.id === cur ? ' selected' : ''}>${esc(label)}</option>`;
   }).join('');
+  els.select.disabled = !state.meetings.length;
 }
 
 function updateMeetingChrome() {
   const m = state.current;
-  // While the broadcast is paused (정회·감사중지) the channel still names this meeting.
-  const paused = !m?.collecting && state.channel?.xcgcd === m?.xcgcd && state.channel?.xstat !== '1' && state.channel?.xbttn;
-  els.liveBadge.hidden = !m?.collecting && !paused;
-  els.liveBadge.textContent = m?.collecting ? '● 생중계' : `⏸ ${state.channel?.xbttn || ''}`;
-  els.liveBadge.classList.toggle('paused', !!paused);
-  if (m?.xcode && m?.xcgcd) {
-    els.video.href = `https://assembly.webcast.go.kr/main/player.asp?xcode=${encodeURIComponent(m.xcode)}&xcgcd=${encodeURIComponent(m.xcgcd)}`;
-    els.video.hidden = false;
-  } else {
-    els.video.hidden = true;
-  }
+  const waiting = !m?.collecting && m && m === cap.meeting && cap.status === 'open';
+  els.liveBadge.hidden = !m?.collecting && !waiting;
+  els.liveBadge.textContent = m?.collecting ? '● 생중계' : '⏸ 자막 대기';
+  els.liveBadge.classList.toggle('paused', !!waiting);
+  els.video.href = 'https://assembly.webcast.go.kr/main/';
+  els.video.hidden = false;
+  els.rename.hidden = !m;
   document.title = `${m?.collecting ? '● ' : ''}문체위 실시간 속기 - 한국관광공사 상황반`;
 }
 
-async function selectMeeting(xcgcd) {
-  const m = state.meetings.find((x) => x.xcgcd === xcgcd);
+async function selectMeeting(id) {
+  const m = state.meetings.find((x) => x.id === id);
   if (!m) return;
-  stopPolling();
   const token = ++state.loadToken;
   state.current = m;
   state.segs = []; state.byN = new Map();
   state.selected.clear(); state.active = null; state.anchor = null; state.unseen = 0;
-  state.assign = load(`munche.assign.${xcgcd}`, {});
-  els.select.value = xcgcd;
-  history.replaceState(null, '', `#${encodeURIComponent(xcgcd)}`);
+  state.assign = load(`munche.assign.${id}`, {});
+  els.select.value = id;
+  history.replaceState(null, '', `#${encodeURIComponent(id)}`);
   updateMeetingChrome();
   els.transcript.innerHTML = '';
   setStatus('속기를 불러오는 중…');
 
   try {
-    const data = await getJSON(`/api/stt/backlog?xcgcd=${encodeURIComponent(xcgcd)}&after=0`);
+    await flushCapture();
+    const rows = await DB.segs(id);
     if (token !== state.loadToken) return;
-    mergeSegments(data.segments || []);
-    setStatus(state.segs.length ? '' : '아직 속기가 없습니다.');
-    renderAll();
-    if (m.collecting && els.follow.checked) scrollToBottom();
-    else window.scrollTo(0, 0);
-    if (m.collecting) startPolling();
+    mergeSegments(rows);
+    // Captions that arrived while the archive was being read.
+    if (m === cap.meeting) mergeSegments([...cap.rows.values()]);
   } catch (e) {
-    if (token === state.loadToken) setStatus(`속기를 받지 못했습니다 (${e.message}). 다시 선택해 주세요.`);
+    if (token !== state.loadToken) return;
+    if (m === cap.meeting) mergeSegments([...cap.rows.values()]);
+    else { setStatus(`저장된 속기를 읽지 못했습니다 (${e.message}).`); return; }
   }
+  setStatus(state.segs.length ? '' : '아직 속기가 없습니다.');
+  renderAll();
+  if (m.collecting && els.follow.checked) scrollToBottom();
+  else window.scrollTo(0, 0);
+  updateBanner();
 }
 
 function setStatus(text) { els.status.textContent = text; }
 
-/* ---------- segments & polling ---------- */
+/* ---------- segments ---------- */
 // Returns segments that are new (not previously known). Existing ones whose text changed are updated in place.
 function mergeSegments(list) {
   const added = [];
@@ -221,36 +227,251 @@ function mergeSegments(list) {
   return added;
 }
 
-function startPolling() {
-  stopPolling();
-  state.pollTimer = setInterval(poll, POLL_MS);
+// Live captions for the meeting on screen.
+function ingest(rows) {
+  if (!state.current) return;
+  const wasNearBottom = nearBottom();
+  const lastBefore = state.segs[state.segs.length - 1]?.n;
+  const added = mergeSegments(rows);
+  if (!added.length) return;
+  setStatus('');
+  computeSuggestions();
+  // Out-of-order arrival is rare; fall back to a full render when it happens.
+  if (lastBefore != null && added[0].n < lastBefore) renderAll(true);
+  else appendLines(added);
+  refreshSearch(false);
+  renderDetected();
+  updateFixCount();
+  if (els.follow.checked && wasNearBottom) scrollToBottom();
+  else { state.unseen += added.length; showJumpNew(); }
 }
-function stopPolling() { clearInterval(state.pollTimer); state.pollTimer = null; }
 
-let polling = false;
-async function poll() {
-  if (polling || document.hidden || !state.current) return;
-  polling = true;
-  const token = state.loadToken;
-  try {
-    const lastN = state.segs.length ? state.segs[state.segs.length - 1].n : 0;
-    const data = await getJSON(`/api/stt/backlog?xcgcd=${encodeURIComponent(state.current.xcgcd)}&after=${Math.max(0, lastN - 2)}`);
-    if (token !== state.loadToken) return;
-    const wasNearBottom = nearBottom();
-    const lastBefore = state.segs[state.segs.length - 1]?.n;
-    const added = mergeSegments(data.segments || []);
-    if (!added.length) return;
-    setStatus('');
-    computeSuggestions();
-    // Out-of-order arrival is rare; fall back to a full render when it happens.
-    if (lastBefore != null && added[0].n < lastBefore) renderAll();
-    else appendLines(added);
-    refreshSearch(false);
-    renderDetected();
-    updateFixCount();
-    if (els.follow.checked && wasNearBottom) scrollToBottom();
-    else { state.unseen += added.length; showJumpNew(); }
-  } catch { /* transient; next tick retries */ } finally { polling = false; }
+/* ---------- live capture: 국회 인터넷의사중계 AI 자막 WebSocket ---------- */
+// The webcast player gets this address from live_play.asp (xsami) and appends /hls for the HLS player.
+// Messages: {segment, transcript, transcripts: [[화자구분, 문장], ...], final}. A segment is re-sent as it is refined.
+const WS_DEFAULT = 'wss://smiai.webcast.go.kr:8091/aistt/munche/hls';
+const LIVE_IDLE_MS = 90000; // no caption for this long → 자막 대기
+const FLUSH_MS = 1500;
+const cap = {
+  url: load('munche.wsUrl', WS_DEFAULT),
+  on: load('munche.capture', true),
+  ws: null,
+  status: 'off',        // off | connecting | open | other-tab
+  owner: false,         // this tab holds the capture lock
+  lastMsg: 0, received: 0,
+  conn: 0, retry: 0, retryTimer: null,
+  meeting: null,        // meeting receiving captions
+  segMap: new Map(),    // `${conn}:${segment}` -> row
+  rows: new Map(),      // n -> row (this session, capture meeting)
+  pending: new Map(),   // n -> row not yet written
+  flushTimer: null,
+  releaseLock: null,
+};
+const bc = 'BroadcastChannel' in window ? new BroadcastChannel('munche-capture') : null;
+
+function captionText(msg) {
+  let t = Array.isArray(msg.transcripts)
+    ? msg.transcripts.map((x) => String(x?.[1] ?? '').trim().replace(/^-\s*/, '')).filter(Boolean).join(' ')
+    : String(msg.transcript ?? '');
+  t = t.replace(/&nbsp;/g, ' ').replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim();
+  return t;
+}
+
+function captureMeeting() {
+  const today = kstDate();
+  if (cap.meeting?.conf_date === today) return cap.meeting;
+  // A new day starts a new meeting; captions already mapped belong to the old one.
+  flushCapture();
+  cap.segMap.clear(); cap.rows.clear();
+  const id = `${today}-1`;
+  let m = state.meetings.find((x) => x.id === id);
+  if (!m) {
+    m = asMeeting({ id, subject: '문체위 회의', conf_date: today, segment_count: 0, nextN: 1, updated: new Date().toISOString() });
+    state.meetings.unshift(m);
+    state.meetings.sort((a, b) => String(b.id).localeCompare(String(a.id)));
+  }
+  cap.meeting = m;
+  return m;
+}
+
+function onCaption(msg) {
+  if (msg == null || msg.segment == null) return;
+  const text = captionText(msg);
+  if (!text) return;
+  const m = captureMeeting();
+  const key = `${cap.conn}:${msg.segment}`;
+  let row = cap.segMap.get(key);
+  const isNew = !row;
+  if (isNew) {
+    row = { mid: m.id, n: m.nextN++, t: text, at: new Date().toISOString() };
+    cap.segMap.set(key, row);
+    cap.rows.set(row.n, row);
+    m.segment_count++;
+  } else if (row.t === text) {
+    return;
+  } else {
+    row.t = text;
+  }
+  m.updated = new Date().toISOString();
+  cap.pending.set(row.n, row);
+  if (!cap.flushTimer) cap.flushTimer = setTimeout(flushCapture, FLUSH_MS);
+  cap.lastMsg = Date.now(); cap.received++;
+  bc?.postMessage({ type: 'rows', meeting: meetingRecord(m), rows: [row] });
+
+  const wasLive = m.collecting;
+  markLive();
+  if (!wasLive || isNew) renderMeetingSelect();
+  if (state.current === m) ingest([row]);
+  else if (!state.current) selectMeeting(m.id);
+  updateBanner();
+  renderCapture();
+}
+
+async function flushCapture() {
+  clearTimeout(cap.flushTimer); cap.flushTimer = null;
+  if (!cap.meeting || !cap.pending.size) return;
+  const rows = [...cap.pending.values()];
+  cap.pending.clear();
+  try { await DB.save(meetingRecord(cap.meeting), rows); } catch { /* kept in memory for this session */ }
+}
+
+function markLive() {
+  const live = cap.owner && cap.status === 'open' && Date.now() - cap.lastMsg < LIVE_IDLE_MS;
+  for (const m of state.meetings) m.collecting = live && m === cap.meeting;
+  if (state.current) updateMeetingChrome();
+}
+
+function updateBanner() {
+  const m = cap.meeting;
+  if (m?.collecting && state.current !== m) {
+    showBanner(`문체위 생중계 자막 수신 중: ${m.conf_date} ${m.subject}`, '이동', () => selectMeeting(m.id));
+  } else {
+    els.banner.hidden = true;
+  }
+}
+
+function connect() {
+  clearTimeout(cap.retryTimer); cap.retryTimer = null;
+  if (!cap.on || !cap.owner) return;
+  try { cap.ws?.close(); } catch { /* already closed */ }
+  let ws;
+  try { ws = new WebSocket(cap.url, 'echo-protocol'); } catch (e) {
+    cap.status = 'off'; renderCapture(`주소 오류: ${e.message}`); return;
+  }
+  cap.ws = ws; cap.conn++; cap.status = 'connecting'; renderCapture();
+  ws.binaryType = 'arraybuffer';
+  let opened = 0; let got = false;
+  ws.onopen = () => { if (cap.ws !== ws) return; opened = Date.now(); cap.status = 'open'; renderCapture(); markLive(); };
+  ws.onmessage = (e) => {
+    if (cap.ws !== ws || typeof e.data !== 'string') return;
+    if (!got) { got = true; cap.retry = 0; }
+    let msg; try { msg = JSON.parse(e.data); } catch { return; }
+    onCaption(msg);
+  };
+  ws.onclose = () => {
+    if (cap.ws !== ws) return;
+    cap.ws = null; cap.status = 'off';
+    markLive(); renderCapture(); flushCapture();
+    if (cap.on && cap.owner) {
+      // The server closes right away when the channel has no broadcast; keep checking.
+      const idle = opened && !got && Date.now() - opened < 5000;
+      if (opened && !idle) cap.retry = 0;
+      const wait = Math.min(30000, 5000 * 2 ** Math.min(cap.retry++, 3));
+      cap.retryTimer = setTimeout(connect, wait);
+      if (idle) { cap.status = 'idle'; renderCapture(`${Math.round(wait / 1000)}초마다 확인`); }
+      else renderCapture(`연결 끊김 · ${Math.round(wait / 1000)}초 뒤 다시 연결`);
+    }
+  };
+}
+
+function disconnect() {
+  clearTimeout(cap.retryTimer); cap.retryTimer = null;
+  const ws = cap.ws; cap.ws = null; cap.status = cap.owner ? 'off' : 'other-tab'; cap.retry = 0;
+  try { ws?.close(); } catch { /* already closed */ }
+  flushCapture(); markLive(); renderCapture();
+}
+
+// Only one tab captures (otherwise each tab would number the same captions separately); the others follow it.
+function claimCapture() {
+  if (!navigator.locks) { cap.owner = true; connect(); return; }
+  navigator.locks.request('munche-capture', { ifAvailable: true }, (lock) => {
+    if (!lock) {
+      cap.status = 'other-tab'; renderCapture();
+      // Take over when the capturing tab closes.
+      navigator.locks.request('munche-capture', () => new Promise((release) => { cap.releaseLock = release; cap.owner = true; connect(); }));
+      return undefined;
+    }
+    return new Promise((release) => { cap.releaseLock = release; cap.owner = true; connect(); });
+  });
+}
+
+bc?.addEventListener('message', ({ data }) => {
+  if (data?.type !== 'rows' || cap.owner) return;
+  let m = state.meetings.find((x) => x.id === data.meeting.id);
+  if (!m) { m = asMeeting(data.meeting); state.meetings.unshift(m); state.meetings.sort((a, b) => String(b.id).localeCompare(String(a.id))); }
+  else Object.assign(m, data.meeting);
+  m.collecting = true;
+  clearTimeout(m.liveTimer);
+  m.liveTimer = setTimeout(() => { m.collecting = false; renderMeetingSelect(); if (state.current === m) updateMeetingChrome(); }, LIVE_IDLE_MS);
+  renderMeetingSelect();
+  if (state.current === m) { updateMeetingChrome(); ingest(data.rows); }
+  else if (!state.current) selectMeeting(m.id);
+  if (state.current !== m) showBanner(`문체위 생중계 자막 수신 중 (다른 탭): ${m.conf_date} ${m.subject}`, '이동', () => selectMeeting(m.id));
+});
+
+function renderCapture(note) {
+  const el = els.capStatus;
+  if (!el) return;
+  let text; let cls = '';
+  if (!cap.on) { text = '꺼짐'; } else if (cap.status === 'other-tab') { text = '다른 탭에서 받는 중'; cls = 'ok'; } else if (cap.status === 'connecting') { text = '연결 중…'; } else if (cap.status === 'open') {
+    const live = Date.now() - cap.lastMsg < LIVE_IDLE_MS;
+    text = live ? `● 자막 수신 중 (${cap.received.toLocaleString()}건)` : '연결됨 · 중계 시작 대기';
+    cls = live ? 'live' : 'ok';
+  } else if (cap.status === 'idle') { text = '문체위 자막 방송 없음 · 대기 중'; cls = 'ok'; } else { text = '연결 안 됨'; cls = 'bad'; }
+  el.textContent = note ? `${text} — ${note}` : text;
+  el.className = `cap-status ${cls}`;
+}
+setInterval(() => { if (cap.owner) { markLive(); renderMeetingSelect(); renderCapture(); updateBanner(); } }, 15000);
+window.addEventListener('pagehide', () => { flushCapture(); });
+
+/* ---------- backup ---------- */
+async function exportArchive() {
+  await flushCapture();
+  const meetings = (await DB.meetings()).map((m) => ({ ...m, assign: load(`munche.assign.${m.id}`, {}) }));
+  const segs = [];
+  for (const m of meetings) segs.push(...await DB.segs(m.id));
+  const blob = new Blob([JSON.stringify({ app: 'munche-minutes', version: 1, exported: new Date().toISOString(), meetings, segs })], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `문체위_속기_백업_${kstDate()}.json`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+
+async function importArchive(file) {
+  let data;
+  try { data = JSON.parse(await file.text()); } catch { toast('백업 파일을 읽지 못했습니다.'); return; }
+  if (data?.app !== 'munche-minutes' || !Array.isArray(data.meetings) || !Array.isArray(data.segs)) { toast('이 앱의 백업 파일이 아닙니다.'); return; }
+  const existing = new Map((await DB.meetings()).map((m) => [m.id, m]));
+  let added = 0;
+  for (const m of data.meetings) {
+    if (!m?.id || m.id === cap.meeting?.id) continue;
+    const rows = data.segs.filter((s) => s.mid === m.id && s.n != null && s.t);
+    const cur = existing.get(m.id);
+    // Same meeting on both sides: keep whichever has more lines.
+    if (cur && cur.segment_count >= rows.length) continue;
+    const { assign, ...rec } = m;
+    rec.segment_count = rows.length;
+    rec.nextN = Math.max(rec.nextN || 0, ...rows.map((s) => s.n + 1), 1);
+    await DB.save(rec, rows);
+    if (assign && !localStorage.getItem(`munche.assign.${m.id}`)) store(`munche.assign.${m.id}`, assign);
+    added++;
+  }
+  toast(added ? `회의 ${added}건을 가져왔습니다.` : '새로 가져올 회의가 없습니다.');
+  state.meetings = state.meetings.filter((m) => m === cap.meeting);
+  await loadMeetings(false);
+  if (!state.current && state.meetings[0]) selectMeeting(state.meetings[0].id);
+  else if (state.current) selectMeeting(state.current.id);
 }
 
 /* ---------- speakers ---------- */
@@ -1046,6 +1267,85 @@ els.saveTxt.onclick = () => {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 };
 
+/* ---------- HWPX 녹취록 (공사 보고자료 양식) ---------- */
+const WEEKDAY = ['일', '월', '화', '수', '목', '금', '토'];
+function kstParts(iso) {
+  const d = iso ? new Date(iso) : new Date();
+  const [y, mo, da] = kstDate(d).split('-').map(Number);
+  const wd = WEEKDAY[new Date(Date.UTC(y, mo - 1, da)).getUTCDay()];
+  return { y, mo, da, wd, hm: hms(d.toISOString()).slice(0, 5) };
+}
+const dateHead = (p) => `’${String(p.y).slice(2)}. ${p.mo}. ${p.da}(${p.wd})`; // ’26. 11. 27(금)
+const dateBody = (p) => `${p.mo}. ${p.da}.(${p.wd})`; // 11. 27.(금)
+
+function transcriptSpec(list, dept) {
+  const m = state.current;
+  const withTime = els.withTime.checked;
+  const eff = effectiveSpeakers();
+  const idxOf = new Map(state.segs.map((s, i) => [s.n, i]));
+  const items = list.filter(Boolean).map((s) => ({ s, i: idxOf.get(s.n) })).sort((a, b) => a.i - b.i);
+  const firstAt = items[0]?.s.at; const lastAt = items[items.length - 1]?.s.at;
+  const day = kstParts(firstAt || `${m.conf_date}T12:00:00+09:00`);
+  const span = firstAt ? ` ${kstParts(firstAt).hm}~${kstParts(lastAt).hm}` : '';
+  const speakers = new Set(items.map(({ i }) => eff[i]).filter(Boolean));
+
+  const body = [
+    { type: 'h1', text: '회의 개요' },
+    { type: 'h2', lead: '(일  시)', text: `${dateBody(day)}${span}` },
+    { type: 'h2', lead: '(회  의)', text: m.subject },
+    { type: 'h2', lead: '(분  량)', text: `${items.length.toLocaleString()}줄${speakers.size ? `, 화자 ${speakers.size}명` : ''}${items.length < state.segs.length ? ' (선택 구간)' : ''}` },
+    { type: 'note', text: '국회 인터넷의사중계 AI 자막을 옮긴 미확정 녹취로, 인용 전 공식 회의록 확인 필요' },
+    { type: 'h1', text: '녹취 내용' },
+  ];
+  // 회의록 양식과 같이: 같은 화자의 연속된 줄은 한 문단, 건너뛴 곳은 (중략)
+  let group = null;
+  const flush = () => {
+    if (!group) return;
+    const text = (withTime ? `[${group.time}] ` : '') + group.texts.join(' ');
+    body.push(group.spk ? { type: 'h2', lead: `(${group.spk})`, text } : { type: 'h2', text });
+    group = null;
+  };
+  for (const { s, i } of items) {
+    const spk = eff[i];
+    if (!group || group.spk !== spk || i !== group.lastI + 1) {
+      const gap = group && i !== group.lastI + 1;
+      flush();
+      if (gap) body.push({ type: 'h3', text: '(중략)' });
+      group = { spk, time: hms(s.at), texts: [] };
+    }
+    group.texts.push(s.t);
+    group.lastI = i;
+  }
+  flush();
+  return { title: `${m.subject} 녹취록`, date: dateHead(day), dept, body };
+}
+
+els.hwpxDept.value = load('munche.hwpxDept', '국회상황반');
+els.hwpxDept.onchange = () => store('munche.hwpxDept', els.hwpxDept.value.trim());
+els.saveHwpx.onclick = async () => {
+  const m = state.current;
+  if (!m || !state.segs.length) { toast('저장할 속기가 없습니다.'); return; }
+  const list = state.selected.size ? selectedSegs() : state.segs;
+  const btn = els.saveHwpx;
+  btn.disabled = true; btn.textContent = '만드는 중…';
+  try {
+    const spec = transcriptSpec(list, els.hwpxDept.value.trim() || '국회상황반');
+    const blob = await HWPX.build(spec);
+    const d = kstParts(list[0]?.at || `${m.conf_date}T12:00:00+09:00`);
+    const ymd = `${String(d.y).slice(2)}${String(d.mo).padStart(2, '0')}${String(d.da).padStart(2, '0')}`;
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `${ymd}_${spec.title.replace(/[\\/:*?"<>|]+/g, '_')}.hwpx`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    toast(`${state.selected.size ? '선택한' : '전체'} ${list.length.toLocaleString()}줄을 HWPX로 저장했습니다`);
+  } catch (e) {
+    toast(`HWPX 저장 실패: ${e.message}`);
+  } finally {
+    btn.disabled = false; btn.textContent = 'HWPX 저장';
+  }
+};
+
 // 본문을 드래그해 복사하면 (회의록 양식일 때) 줄바꿈 없이 화자별 한 문단으로 붙인다.
 document.addEventListener('copy', (e) => {
   const sel = window.getSelection();
@@ -1465,7 +1765,37 @@ els.autoName.onchange = () => {
 };
 els.baseRoster.addEventListener('toggle', () => { if (els.baseRoster.open) renderBaseRoster(); });
 els.rosterForm.onsubmit = (e) => { e.preventDefault(); addToRoster(els.rosterInput.value); els.rosterInput.value = ''; };
-document.addEventListener('visibilitychange', () => { if (!document.hidden && state.pollTimer) poll(); });
+els.rename.onclick = async () => {
+  const m = state.current;
+  if (!m) return;
+  const name = window.prompt('회의 이름 (예: 2026년도 국정감사 - 문화체육관광부)', m.subject);
+  if (!name || !name.trim()) return;
+  m.subject = name.trim();
+  try { await DB.save(meetingRecord(m), []); } catch { /* shown for this session */ }
+  if (m === cap.meeting) bc?.postMessage({ type: 'rows', meeting: meetingRecord(m), rows: [] });
+  renderMeetingSelect(); updateBanner();
+};
+els.capOn.onchange = () => {
+  cap.on = els.capOn.checked;
+  store('munche.capture', cap.on);
+  if (cap.on) connect(); else disconnect();
+  renderCapture();
+};
+els.capUrlSave.onclick = () => {
+  const v = els.capUrl.value.trim() || WS_DEFAULT;
+  if (!/^wss?:\/\//.test(v)) { toast('wss:// 로 시작하는 주소를 넣어 주세요.'); return; }
+  cap.url = v; els.capUrl.value = v;
+  if (v === WS_DEFAULT) { try { localStorage.removeItem('munche.wsUrl'); } catch { /* storage unavailable */ } } else store('munche.wsUrl', v);
+  if (cap.on && cap.owner) connect();
+  toast('자막 주소를 바꿨습니다.');
+};
+els.exportBtn.onclick = () => exportArchive().catch((e) => toast(`백업 실패: ${e.message}`));
+els.importBtn.onclick = () => els.importFile.click();
+els.importFile.onchange = () => {
+  const f = els.importFile.files[0];
+  els.importFile.value = '';
+  if (f) importArchive(f).catch((e) => toast(`가져오기 실패: ${e.message}`));
+};
 
 /* ---------- boot ---------- */
 state.roster = load('munche.roster', []);
@@ -1480,5 +1810,7 @@ renderRoster();
 const savedQuery = load('munche.query', '');
 if (savedQuery) { els.search.value = savedQuery; buildRegex(savedQuery); }
 refreshSearch(true);
-loadMeetings(true);
-state.listTimer = setInterval(() => { if (!document.hidden) loadMeetings(false).catch(() => {}); }, LIST_POLL_MS);
+els.capOn.checked = cap.on;
+els.capUrl.value = cap.url;
+renderCapture();
+loadMeetings(true).finally(claimCapture);

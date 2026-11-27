@@ -282,3 +282,15 @@ kbd {
 }
 .sum-keyform .row { display: flex; gap: 6px; margin-top: 8px; }
 .sum-foot { display: flex; gap: 6px; padding: 8px 14px 12px; }
+
+/* 자막 수집 */
+.cap-status { margin: 8px 0; padding: 6px 10px; border-radius: 6px; font-size: 13px; background: var(--bg); color: var(--muted); border: 1px solid var(--line); }
+.cap-status.ok { color: var(--speaker); }
+.cap-status.live { color: var(--live); font-weight: 600; }
+.cap-status.bad { color: var(--accent); }
+.cap-url { display: flex; gap: 6px; margin-top: 6px; }
+.cap-url input { flex: 1; min-width: 0; font: 12px ui-monospace, Consolas, monospace; padding: 4px 6px; border: 1px solid var(--line); border-radius: 4px; background: var(--surface); color: var(--text); }
+.dept-row { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-size: 13px; color: var(--muted); }
+.dept-row input { flex: 1; min-width: 0; padding: 4px 6px; border: 1px solid var(--line); border-radius: 4px; background: var(--surface); color: var(--text); font: inherit; }
+#copyAll { grid-column: span 2; }
+.steps { margin: 6px 0 0; padding-left: 18px; }
