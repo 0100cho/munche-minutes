@@ -8,7 +8,8 @@
 param(
   [string]$Pick = '',
   [string]$Out = '',
-  [int]$Pages = 3
+  [string]$Year = '',  # 예: 2026 → 그해 자막 있는 회의 전부
+  [int]$Pages = 0      # 0 이면 목록 끝까지
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -58,10 +59,11 @@ function Clean-Text([string]$s) {
 
 function Get-Meetings {
   $list = @()
-  for ($pg = 1; $pg -le $Pages; $pg++) {
+  for ($pg = 1; $Pages -eq 0 -or $pg -le $Pages; $pg++) {
     $j = Get-Json "$Base/list.do?cmd=subList&menu=30&mc=$MC&mc_param2=$MC&curPages=$pg&"
     if (-not $j.confList) { break }
     $list += $j.confList
+    if ($list.Count -ge [int]$j.totCnt -or $pg -ge 50) { break }
   }
   return $list | Where-Object { $_.sami -eq '1' } | ForEach-Object {
     [pscustomobject]@{
@@ -134,7 +136,9 @@ try {
   Write-Host '문체위 다시 보기 회의 목록을 받는 중…'
   $meetings = @(Get-Meetings)
   if (-not $meetings.Count) { throw '자막이 있는 문체위 회의를 찾지 못했습니다.' }
-  if ($Pick) {
+  if ($Year) {
+    $chosen = @($meetings | Where-Object { $_.'일자'.StartsWith($Year) })
+  } elseif ($Pick) {
     $keys = $Pick -split ',' | ForEach-Object { $_.Trim() }
     $chosen = @($meetings | Where-Object { $keys -contains ('{0} {1}' -f $_.'일자', $_.ct3) })
   } else {
@@ -161,10 +165,10 @@ try {
   Write-Host ''
   Write-Host "저장했습니다: $Out"
   Write-Host "앱 오른쪽 '자막 수집' 칸의 [백업 불러오기]로 이 파일을 고르세요."
-  if (-not $Pick) { Start-Process explorer.exe "/select,`"$Out`"" }
+  if (-not $Pick -and -not $Year) { Start-Process explorer.exe "/select,`"$Out`"" }
 } catch {
   Write-Host ''
   Write-Host "오류: $($_.Exception.Message)" -ForegroundColor Red
-  if (-not $Pick) { Read-Host '엔터를 누르면 닫힙니다' | Out-Null }
+  if (-not $Pick -and -not $Year) { Read-Host '엔터를 누르면 닫힙니다' | Out-Null }
   exit 1
 }

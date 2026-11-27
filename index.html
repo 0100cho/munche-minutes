@@ -53,10 +53,12 @@
         </div>
         <input id="importFile" type="file" accept="application/json,.json" hidden />
         <details class="base-roster">
-          <summary>지난 회의 가져오기 (다시 보기 자막)</summary>
-          <p class="hint">국회 영상회의록(다시 보기)의 AI 자막과 발언자 목록을 받아 화자까지 지정된 파일로 만듭니다. 브라우저가 직접 받을 수 없어 PC에서 도구를 한 번 실행합니다.</p>
+          <summary>지난 회의 가져오기 (공식 회의록·다시 보기 자막)</summary>
+          <p class="hint">브라우저가 국회 사이트에서 직접 받을 수 없어 PC에서 도구를 한 번 실행합니다. 둘 다 화자까지 지정된 파일을 만듭니다.<br>
+            · <b>공식 회의록</b>: 속기사가 정리한 회의록(정확). 회의 후 며칠~몇 주 뒤 올라옴. 시각은 개의·정회 시각 사이 추정치<br>
+            · <b>다시 보기 자막</b>: 영상회의록 AI 자막. 회의 다음 날쯤 생기며, 국정감사는 없는 날이 많음</p>
           <ol class="hint steps">
-            <li><a href="./tools/vod_import.ps1" download="문체위_다시보기_가져오기.ps1">가져오기 도구 받기</a></li>
+            <li>도구 받기: <a href="./tools/minutes_import.ps1" download="문체위_회의록_가져오기.ps1">공식 회의록</a> · <a href="./tools/vod_import.ps1" download="문체위_다시보기_가져오기.ps1">다시 보기 자막</a></li>
             <li>받은 파일을 오른쪽 클릭 → <b>PowerShell에서 실행</b></li>
             <li>목록 창에서 회의 선택 → 확인 (다운로드 폴더에 JSON 저장)</li>
             <li>위 <b>백업 불러오기</b>로 그 파일 선택</li>
